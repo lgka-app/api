@@ -69,7 +69,7 @@ async function writeText(env: AppEnv, key: string, text: string): Promise<void> 
 const memo = new Map<string, { until: number; value: unknown }>();
 const inflight = new Map<string, Promise<unknown>>();
 let memoGen = 0;
-export const MEMO_MS = 30_000;
+export const MEMO_MS = 5_000;
 const STALE_COOLDOWN_MS = 5_000;
 
 function memoGet<T>(key: string): T | undefined {
