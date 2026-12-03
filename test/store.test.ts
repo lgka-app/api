@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppEnv } from "../src/env";
 import { gcFiles } from "../src/jobs/gc";
 import {
@@ -7,6 +7,7 @@ import {
   getResource,
   getState,
   lockKey,
+  MEMO_MS,
   memoClear,
   putResource,
   putState,
@@ -66,6 +67,10 @@ beforeEach(() => {
   env = { FILES: bucket as unknown as R2Bucket } as AppEnv;
 });
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe("R2 store", () => {
   it("writes resource + manifest under data/ and reads them back", async () => {
     const first = await putResource(env, "events", { events: [1] }, { sourceUpdatedAt: "x" });
@@ -85,6 +90,65 @@ describe("R2 store", () => {
     await putState(env, "news", { etag: "abc" });
     expect(bucket.objects.has("data/state/news.json")).toBe(true);
     expect(await getState(env, "news")).toEqual({ etag: "abc" });
+  });
+
+  it("coalesces concurrent reads of the same key into a single R2 get", async () => {
+    await putResource(env, "events", { events: [1, 2, 3] });
+    memoClear();
+
+    const counts = new Map<string, number>();
+    const realGet = bucket.get.bind(bucket);
+    bucket.get = async (key: string) => {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      await new Promise((r) => setTimeout(r, 15));
+      return realGet(key);
+    };
+
+    const [manifests, resources] = await Promise.all([
+      Promise.all(Array.from({ length: 20 }, () => getManifest(env))),
+      Promise.all(Array.from({ length: 20 }, () => getResource<{ events: number[] }>(env, "events"))),
+    ]);
+
+    expect(counts.get("data/manifest.json")).toBe(1);
+    expect(counts.get("data/res/events.json")).toBe(1);
+    const firstHash = manifests[0]?.events?.hash;
+    expect(firstHash).toBeTruthy();
+    expect(manifests.every((m) => m.events?.hash === firstHash)).toBe(true);
+    expect(resources.every((r) => r?.data.events.length === 3)).toBe(true);
+  });
+
+  it("retries once on R2 10058 simultaneous-read rate limit", async () => {
+    await putResource(env, "weather", { temp: 12 });
+    memoClear();
+
+    let calls = 0;
+    const realGet = bucket.get.bind(bucket);
+    bucket.get = async (key: string) => {
+      calls++;
+      if (calls === 1) throw new Error("get: Reduce your rate of simultaneous reads on the same object. (10058)");
+      return realGet(key);
+    };
+
+    const manifest = await getManifest(env);
+    expect(calls).toBe(2);
+    expect(manifest.weather).toBeDefined();
+  });
+
+  it("falls back to stale memo when R2 10058 persists after TTL expiry", async () => {
+    const t0 = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(t0);
+    await putResource(env, "weather", { temp: 15 });
+    const first = await getManifest(env);
+    expect(first.weather).toBeDefined();
+
+    // Expire memo TTL, then simulate persistent R2 10058 rate limiting
+    nowSpy.mockReturnValue(t0 + MEMO_MS + 1_000);
+    bucket.get = async () => {
+      throw new Error("get: Reduce your rate of simultaneous reads on the same object. (10058)");
+    };
+
+    const fallback = await getManifest(env);
+    expect(fallback).toEqual(first);
   });
 });
 

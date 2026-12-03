@@ -29,6 +29,8 @@ export function embedTargets(query: Record<string, string>): Set<ResourceName> {
   return out;
 }
 
+const inflightEmbed = new Map<string, Promise<string>>();
+
 /**
  * Returns the resource JSON with PDFs inlined. Served from the precomputed R2
  * variant when it matches the current hash; otherwise built from R2 once and
@@ -40,9 +42,23 @@ export async function embeddedResourceJson(env: AppEnv, name: ResourceName, stor
     const cached = JSON.parse(raw) as StoredResource;
     if (cached.hash === stored.hash) return raw;
   }
-  await embedPdfs(env, name, stored.data);
-  await putEmbedded(env, name, stored);
-  return JSON.stringify(stored);
+  const key = `${name}:${stored.hash}`;
+  const existing = inflightEmbed.get(key);
+  if (existing) return existing;
+
+  let p!: Promise<string>;
+  p = (async () => {
+    try {
+      const copy = structuredClone(stored);
+      await embedPdfs(env, name, copy.data);
+      await putEmbedded(env, name, copy);
+      return JSON.stringify(copy);
+    } finally {
+      if (inflightEmbed.get(key) === p) inflightEmbed.delete(key);
+    }
+  })();
+  inflightEmbed.set(key, p);
+  return p;
 }
 
 /** Mutates `data` in place, adding `pdf.base64` to every PDF reference of the resource. */
