@@ -92,32 +92,7 @@ describe("R2 store", () => {
     expect(await getState(env, "news")).toEqual({ etag: "abc" });
   });
 
-  it("coalesces concurrent reads of the same key into a single R2 get", async () => {
-    await putResource(env, "events", { events: [1, 2, 3] });
-    memoClear();
-
-    const counts = new Map<string, number>();
-    const realGet = bucket.get.bind(bucket);
-    bucket.get = async (key: string) => {
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-      await new Promise((r) => setTimeout(r, 15));
-      return realGet(key);
-    };
-
-    const [manifests, resources] = await Promise.all([
-      Promise.all(Array.from({ length: 20 }, () => getManifest(env))),
-      Promise.all(Array.from({ length: 20 }, () => getResource<{ events: number[] }>(env, "events"))),
-    ]);
-
-    expect(counts.get("data/manifest.json")).toBe(1);
-    expect(counts.get("data/res/events.json")).toBe(1);
-    const firstHash = manifests[0]?.events?.hash;
-    expect(firstHash).toBeTruthy();
-    expect(manifests.every((m) => m.events?.hash === firstHash)).toBe(true);
-    expect(resources.every((r) => r?.data.events.length === 3)).toBe(true);
-  });
-
-  it("retries once on R2 10058 simultaneous-read rate limit", async () => {
+  it("retries up to twice on R2 10058 simultaneous-read rate limit", async () => {
     await putResource(env, "weather", { temp: 12 });
     memoClear();
 
@@ -125,13 +100,25 @@ describe("R2 store", () => {
     const realGet = bucket.get.bind(bucket);
     bucket.get = async (key: string) => {
       calls++;
-      if (calls === 1) throw new Error("get: Reduce your rate of simultaneous reads on the same object. (10058)");
+      if (calls <= 2) throw new Error("get: Reduce your rate of simultaneous reads on the same object. (10058)");
       return realGet(key);
     };
 
     const manifest = await getManifest(env);
-    expect(calls).toBe(2);
+    expect(calls).toBe(3);
     expect(manifest.weather).toBeDefined();
+  });
+
+  it("propagates non-10058 errors instead of masking real failures", async () => {
+    await putResource(env, "weather", { temp: 12 });
+    const first = await getManifest(env);
+    expect(first.weather).toBeDefined();
+    memoClear();
+
+    bucket.get = async () => {
+      throw new Error("boom: unexpected R2 error");
+    };
+    await expect(getManifest(env)).rejects.toThrow("boom: unexpected R2 error");
   });
 
   it("falls back to stale memo when R2 10058 persists after TTL expiry", async () => {

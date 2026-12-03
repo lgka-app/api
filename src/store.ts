@@ -45,13 +45,14 @@ function isR2RateLimit(err: unknown): boolean {
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 async function readText(env: AppEnv, key: string): Promise<string | null> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const obj = await env.FILES.get(key);
       return obj ? await obj.text() : null;
     } catch (err) {
-      if (attempt === 0 && isR2RateLimit(err)) {
-        await delay(50 + Math.floor(Math.random() * 100));
+      if (attempt < 2 && isR2RateLimit(err)) {
+        const base = attempt === 0 ? 40 : 120;
+        await delay(base + Math.floor(Math.random() * 100));
         continue;
       }
       throw err;
@@ -63,11 +64,10 @@ async function writeText(env: AppEnv, key: string, text: string): Promise<void> 
   await env.FILES.put(key, text, JSON_PUT);
 }
 
-// Per-isolate memo + single-flight coalescing: collapses bursts of identical R2
-// reads so a rush of simultaneous /v1/sync calls never triggers R2 10058
-// ("Reduce your rate of simultaneous reads on the same object").
+// Per-isolate value memo (never stores Promises — Cloudflare Workers forbids
+// resolving a Promise created by one request inside another request). Keeps
+// expired values available as a fallback if R2 returns 10058 under a burst.
 const memo = new Map<string, { until: number; value: unknown }>();
-const inflight = new Map<string, Promise<unknown>>();
 let memoGen = 0;
 export const MEMO_MS = 5_000;
 const STALE_COOLDOWN_MS = 5_000;
@@ -86,38 +86,27 @@ function memoSet(key: string, value: unknown, ttlMs = MEMO_MS) {
 export function memoClear() {
   memoGen++;
   memo.clear();
-  inflight.clear();
 }
 
-async function readCoalesced<T>(key: string, loader: () => Promise<T>, cacheValue: (v: T) => boolean = () => true): Promise<T> {
+async function readMemoised<T>(key: string, loader: () => Promise<T>, cacheValue: (v: T) => boolean = () => true): Promise<T> {
   const hit = memoGet<T>(key);
   if (hit !== undefined) return hit;
 
-  const existing = inflight.get(key) as Promise<T> | undefined;
-  if (existing) return existing;
-
   const gen = memoGen;
-  let p!: Promise<T>;
-  p = (async () => {
-    try {
-      const value = await loader();
-      if (gen === memoGen && cacheValue(value)) memoSet(key, value);
-      return value;
-    } catch (err) {
-      if (isR2RateLimit(err)) {
-        const stale = memoStale<T>(key);
-        if (stale !== undefined) {
-          if (gen === memoGen) memoSet(key, stale, STALE_COOLDOWN_MS);
-          return stale;
-        }
+  try {
+    const value = await loader();
+    if (gen === memoGen && cacheValue(value)) memoSet(key, value);
+    return value;
+  } catch (err) {
+    if (isR2RateLimit(err)) {
+      const stale = memoStale<T>(key);
+      if (stale !== undefined) {
+        if (gen === memoGen) memoSet(key, stale, STALE_COOLDOWN_MS);
+        return stale;
       }
-      throw err;
-    } finally {
-      if (inflight.get(key) === p) inflight.delete(key);
     }
-  })();
-  inflight.set(key, p);
-  return p;
+    throw err;
+  }
 }
 
 export async function getManifest(env: AppEnv, opts: { fresh?: boolean } = {}): Promise<Manifest> {
@@ -127,14 +116,14 @@ export async function getManifest(env: AppEnv, opts: { fresh?: boolean } = {}): 
     memoSet(MANIFEST_KEY, value);
     return value;
   }
-  return readCoalesced(MANIFEST_KEY, async () => {
+  return readMemoised(MANIFEST_KEY, async () => {
     const raw = await readText(env, MANIFEST_KEY);
     return raw ? (JSON.parse(raw) as Manifest) : {};
   });
 }
 
 function getMemoText(env: AppEnv, key: string): Promise<string | null> {
-  return readCoalesced(key, () => readText(env, key), (v) => v !== null);
+  return readMemoised(key, () => readText(env, key), (v) => v !== null);
 }
 
 export function getResourceRaw(env: AppEnv, name: ResourceName): Promise<string | null> {
