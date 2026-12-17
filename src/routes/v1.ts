@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { requireSchoolAuth } from "../auth";
 import { isResourceName, syncTargets, type AppEnv, type ResourceName } from "../env";
 import { embeddedResourceJson, embedTargets } from "../embed";
-import { fileKey, getManifest, getResource, type StoredResource } from "../store";
+import { fileKey, getManifest, getResource, withR2Retry, type StoredResource } from "../store";
 
 export const v1Routes = new Hono<{ Bindings: AppEnv }>();
 
@@ -81,7 +81,7 @@ v1Routes.get("/v1/files/:file{[0-9a-f]{64}\\.pdf}", async (c) => {
   const hit = await cache.match(cacheKey);
   if (hit) return hit;
 
-  const obj = await c.env.FILES.get(fileKey(sha));
+  const obj = await withR2Retry(() => c.env.FILES.get(fileKey(sha)));
   if (!obj) return c.json({ error: "not found" }, 404);
   const res = new Response(obj.body, {
     headers: {

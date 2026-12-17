@@ -36,32 +36,45 @@ export const lockKey = (name: string) => `locks/${name}`;
 
 const JSON_PUT: R2PutOptions = { httpMetadata: { contentType: "application/json" } };
 
-const R2_RATE_LIMIT_RE = /\b10058\b|Reduce your rate of simultaneous reads/i;
+// Transient R2 errors that Cloudflare documents as safe to retry:
+//   10001 — internal R2 error ("We encountered an internal error. Please try again.")
+//   10058 — per-object simultaneous-read rate limit ("Reduce your rate of simultaneous reads...")
+const R2_TRANSIENT_RE = /\b(?:10001|10058)\b|Reduce your rate of simultaneous reads|We encountered an internal error\. Please try again/i;
 
-function isR2RateLimit(err: unknown): boolean {
-  return err instanceof Error && R2_RATE_LIMIT_RE.test(err.message);
+export function isR2TransientError(err: unknown): boolean {
+  return err instanceof Error && R2_TRANSIENT_RE.test(err.message);
 }
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-async function readText(env: AppEnv, key: string): Promise<string | null> {
-  for (let attempt = 0; attempt < 3; attempt++) {
+export const READ_BACKOFF_MS = [40, 120] as const;
+export const WRITE_BACKOFF_MS = [60, 180, 420] as const;
+
+export async function withR2Retry<T>(
+  op: () => Promise<T>,
+  backoffMs: readonly number[] = READ_BACKOFF_MS,
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
     try {
-      const obj = await env.FILES.get(key);
-      return obj ? await obj.text() : null;
+      return await op();
     } catch (err) {
-      if (attempt < 2 && isR2RateLimit(err)) {
-        const base = attempt === 0 ? 40 : 120;
-        await delay(base + Math.floor(Math.random() * 100));
+      if (attempt < backoffMs.length && isR2TransientError(err)) {
+        await delay(backoffMs[attempt]! + Math.floor(Math.random() * 100));
         continue;
       }
       throw err;
     }
   }
-  return null;
+}
+
+async function readText(env: AppEnv, key: string): Promise<string | null> {
+  return withR2Retry(async () => {
+    const obj = await env.FILES.get(key);
+    return obj ? await obj.text() : null;
+  });
 }
 async function writeText(env: AppEnv, key: string, text: string): Promise<void> {
-  await env.FILES.put(key, text, JSON_PUT);
+  await withR2Retry(() => env.FILES.put(key, text, JSON_PUT), WRITE_BACKOFF_MS);
 }
 
 // Per-isolate value memo (never stores Promises — Cloudflare Workers forbids
@@ -98,7 +111,7 @@ async function readMemoised<T>(key: string, loader: () => Promise<T>, cacheValue
     if (gen === memoGen && cacheValue(value)) memoSet(key, value);
     return value;
   } catch (err) {
-    if (isR2RateLimit(err)) {
+    if (isR2TransientError(err)) {
       const stale = memoStale<T>(key);
       if (stale !== undefined) {
         if (gen === memoGen) memoSet(key, stale, STALE_COOLDOWN_MS);
@@ -186,12 +199,16 @@ export const filePath = (sha256: string) => `/v1/files/${sha256}.pdf`;
 
 export async function putFile(env: AppEnv, sha256: string, bytes: Uint8Array, meta: Record<string, string>): Promise<void> {
   const key = fileKey(sha256);
-  const existing = await env.FILES.head(key); // content-addressed: already there
+  const existing = await withR2Retry(() => env.FILES.head(key), WRITE_BACKOFF_MS); // content-addressed: already there
   if (existing && existing.size === bytes.byteLength) return;
-  await env.FILES.put(key, bytes, {
-    httpMetadata: { contentType: "application/pdf", cacheControl: "public, max-age=31536000, immutable" },
-    customMetadata: { ...meta, sha256 },
-  });
+  await withR2Retry(
+    () =>
+      env.FILES.put(key, bytes, {
+        httpMetadata: { contentType: "application/pdf", cacheControl: "public, max-age=31536000, immutable" },
+        customMetadata: { ...meta, sha256 },
+      }),
+    WRITE_BACKOFF_MS,
+  );
 }
 
 // ---- cron lock -------------------------------------------------------------
@@ -212,26 +229,38 @@ export async function acquireLock(env: AppEnv, name: string, ttlSeconds = 60, no
   const options = (onlyIf: R2Conditional | Headers): R2PutOptions => ({ ...JSON_PUT, onlyIf });
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (await env.FILES.put(key, body, options(new Headers({ "If-None-Match": "*" })))) return token;
-    const current = await env.FILES.get(key);
+    if (await withR2Retry(() => env.FILES.put(key, body, options(new Headers({ "If-None-Match": "*" }))), WRITE_BACKOFF_MS)) return token;
+    const current = await withR2Retry(async () => {
+      const obj = await env.FILES.get(key);
+      return obj ? { etag: obj.etag, text: await obj.text() } : null;
+    });
     if (!current) continue; // released between our two calls: try to create again
     let held: Partial<LockBody> | null = null;
     try {
-      held = JSON.parse(await current.text()) as Partial<LockBody>;
+      held = JSON.parse(current.text) as Partial<LockBody>;
     } catch {
       // unreadable lock body counts as expired
     }
+    if (held?.token === token) return token; // conditional put landed right before a transient R2 10001 response
     const acquiredAt = Date.parse(held?.acquiredAt ?? "");
     if (Number.isFinite(acquiredAt) && now - acquiredAt < ttlSeconds * 1000) return null;
-    return (await env.FILES.put(key, body, options({ etagMatches: current.etag }))) ? token : null;
+    return (await withR2Retry(() => env.FILES.put(key, body, options({ etagMatches: current.etag })), WRITE_BACKOFF_MS)) ? token : null;
   }
   return null;
 }
 
 export async function releaseLock(env: AppEnv, name: string, token: string): Promise<void> {
   const key = lockKey(name);
-  const current = await env.FILES.get(key);
+  const current = await withR2Retry(async () => {
+    const obj = await env.FILES.get(key);
+    return obj ? await obj.text() : null;
+  });
   if (!current) return;
-  const held = JSON.parse(await current.text()) as Partial<LockBody>;
-  if (held.token === token) await env.FILES.delete(key);
+  let held: Partial<LockBody> | null = null;
+  try {
+    held = JSON.parse(current) as Partial<LockBody>;
+  } catch {
+    return;
+  }
+  if (held.token === token) await withR2Retry(() => env.FILES.delete(key), WRITE_BACKOFF_MS);
 }

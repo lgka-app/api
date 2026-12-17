@@ -5,7 +5,7 @@
 //   embed=substitutions.pdf        only that resource (comma-separated list ok)
 import type { AppEnv, ResourceName } from "./env";
 import { isResourceName } from "./env";
-import { fileKey, getEmbeddedRaw, putEmbedded, type StoredResource } from "./store";
+import { fileKey, getEmbeddedRaw, putEmbedded, withR2Retry, type StoredResource } from "./store";
 
 interface PdfRef {
   sha256: string;
@@ -51,9 +51,12 @@ export async function embedPdfs(env: AppEnv, name: ResourceName, data: unknown):
   const refs = pdfRefs(name, data);
   await Promise.all(
     refs.map(async (ref) => {
-      const obj = await env.FILES.get(fileKey(ref.sha256));
-      if (!obj) return;
-      ref.base64 = toBase64(new Uint8Array(await obj.arrayBuffer()));
+      const bytes = await withR2Retry(async () => {
+        const obj = await env.FILES.get(fileKey(ref.sha256));
+        return obj ? new Uint8Array(await obj.arrayBuffer()) : null;
+      });
+      if (!bytes) return;
+      ref.base64 = toBase64(bytes);
     }),
   );
 }

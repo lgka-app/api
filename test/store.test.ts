@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppEnv } from "../src/env";
+import { JOB_NAMES, runDueJobs } from "../src/jobs";
 import { gcFiles } from "../src/jobs/gc";
 import {
   acquireLock,
@@ -9,9 +10,11 @@ import {
   lockKey,
   MEMO_MS,
   memoClear,
+  putFile,
   putResource,
   putState,
   releaseLock,
+  stateKey,
 } from "../src/store";
 
 /** In-memory R2 bucket with the conditional-write semantics the store relies on. */
@@ -137,6 +140,50 @@ describe("R2 store", () => {
     const fallback = await getManifest(env);
     expect(fallback).toEqual(first);
   });
+
+  it("retries transient R2 10001 internal errors on putState, putResource, putFile and reads", async () => {
+    let putFailures = 0;
+    const realPut = bucket.put.bind(bucket);
+    bucket.put = async (key, value, opts) => {
+      if (putFailures < 2) {
+        putFailures++;
+        throw new Error("put: We encountered an internal error. Please try again. (10001)");
+      }
+      return realPut(key, value, opts);
+    };
+
+    await putState(env, "runs", { lastRunAt: { weather: "2026-12-17T07:14:00.000Z" } });
+    expect(putFailures).toBe(2);
+    expect(await getState(env, "runs")).toEqual({ lastRunAt: { weather: "2026-12-17T07:14:00.000Z" } });
+
+    putFailures = 0;
+    const res = await putResource(env, "weather", { temp: 4 });
+    expect(res.changed).toBe(true);
+    expect(putFailures).toBe(2);
+
+    putFailures = 0;
+    const sha = "b".repeat(64);
+    await putFile(env, sha, new Uint8Array([1, 2, 3]), { source: "v_schueler_heute.pdf" });
+    expect(putFailures).toBe(2);
+    expect(bucket.objects.has(`files/${sha}.pdf`)).toBe(true);
+  });
+
+  it("falls back to stale memo when R2 10001 persists on reads after TTL expiry", async () => {
+    const t0 = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(t0);
+    await putResource(env, "weather", { temp: 6 });
+    const first = await getManifest(env);
+    memoClear();
+    // populate memo cleanly
+    expect(await getManifest(env)).toEqual(first);
+
+    nowSpy.mockReturnValue(t0 + MEMO_MS + 1_000);
+    bucket.get = async () => {
+      throw new Error("get: We encountered an internal error. Please try again. (10001)");
+    };
+
+    expect(await getManifest(env)).toEqual(first);
+  });
 });
 
 describe("R2 cron lock", () => {
@@ -177,6 +224,47 @@ describe("R2 cron lock", () => {
       return seen;
     };
     expect(await acquireLock(env, "cron", 120, t0 + 121_000)).toBeNull();
+  });
+
+  it("recovers when conditional put throws transient R2 10001 before or after persisting", async () => {
+    let calls = 0;
+    const realPut = bucket.put.bind(bucket);
+    bucket.put = async (key, value, opts) => {
+      calls++;
+      if (calls === 1) {
+        // Persist first, then throw ambiguous 10001 response
+        await realPut(key, value, opts);
+        throw new Error("put: We encountered an internal error. Please try again. (10001)");
+      }
+      return realPut(key, value, opts);
+    };
+
+    const token = await acquireLock(env, "cron", 120, t0);
+    expect(token).toBeTruthy();
+    bucket.put = realPut;
+    await releaseLock(env, "cron", token!);
+    expect(bucket.objects.has(lockKey("cron"))).toBe(false);
+  });
+
+  it("skips rewriting runs.json on idle cron ticks and swallows releaseLock errors", async () => {
+    const nowIsoStr = new Date().toISOString();
+    const lastRunAt = Object.fromEntries(JOB_NAMES.map((j) => [j, nowIsoStr]));
+    await putState(env, "runs", { lastRunAt });
+
+    let runsPuts = 0;
+    const realPut = bucket.put.bind(bucket);
+    bucket.put = async (key, value, opts) => {
+      if (key === stateKey("runs")) runsPuts++;
+      return realPut(key, value, opts);
+    };
+    bucket.delete = async () => {
+      throw new Error("delete: permanent lock delete error");
+    };
+
+    const out = await runDueJobs(env);
+    expect(out.ran).toEqual([]);
+    expect(out.skipped).toEqual(JOB_NAMES);
+    expect(runsPuts).toBe(0);
   });
 });
 

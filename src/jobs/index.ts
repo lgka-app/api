@@ -86,12 +86,14 @@ export async function runDueJobs(env: AppEnv, opts: { force?: JobName[] | "all" 
       ran.push(result);
       console.log(JSON.stringify({ job, changed: result.changed, ms: Date.now() - started, error: result.error, notes: result.notes.slice(0, 8) }));
     }
-    await putState(env, "runs", run);
+    if (ran.length > 0) await putState(env, "runs", run);
     // e-mail the owner about failures; never let alerting break the run itself
     await evaluateRun(env, ran).catch((e) => console.log(JSON.stringify({ alerts: "evaluate failed", error: e instanceof Error ? e.message : String(e) })));
     return { ran, skipped };
   } finally {
-    await releaseLock(env, "cron", token);
+    await releaseLock(env, "cron", token).catch((e) =>
+      console.log(JSON.stringify({ lock: "release failed", error: e instanceof Error ? e.message : String(e) })),
+    );
   }
 }
 

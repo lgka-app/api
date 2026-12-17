@@ -2,7 +2,7 @@
 // are content-addressed, so a freshly superseded PDF is kept for two days in
 // case a client still holds its URL.
 import type { AppEnv } from "../env";
-import { getResource } from "../store";
+import { getResource, withR2Retry, WRITE_BACKOFF_MS } from "../store";
 import type { SchedulesData } from "./schedules";
 import type { SubstitutionsData } from "./substitutions";
 import type { JobResult } from "./types";
@@ -20,7 +20,7 @@ export async function gcFiles(env: AppEnv): Promise<JobResult> {
   let kept = 0;
   let cursor: string | undefined;
   do {
-    const page = await env.FILES.list({ prefix: "files/", cursor, limit: 500 });
+    const page = await withR2Retry(() => env.FILES.list({ prefix: "files/", cursor, limit: 500 }), WRITE_BACKOFF_MS);
     for (const obj of page.objects) {
       // Only ever touch mirrored PDFs; data/ and locks/ live in the same bucket.
       const match = /^files\/([0-9a-f]{64})\.pdf$/.exec(obj.key);
@@ -28,7 +28,7 @@ export async function gcFiles(env: AppEnv): Promise<JobResult> {
       const sha = match[1]!;
       const old = Date.now() - obj.uploaded.getTime() > GRACE_MS;
       if (!referenced.has(sha) && old) {
-        await env.FILES.delete(obj.key);
+        await withR2Retry(() => env.FILES.delete(obj.key), WRITE_BACKOFF_MS);
         deleted++;
       } else {
         kept++;
