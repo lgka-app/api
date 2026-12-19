@@ -38,8 +38,9 @@ const JSON_PUT: R2PutOptions = { httpMetadata: { contentType: "application/json"
 
 // Transient R2 errors that Cloudflare documents as safe to retry:
 //   10001 — internal R2 error ("We encountered an internal error. Please try again.")
+//   10043 — internal R2 backend error ("Please look at https://www.cloudflarestatus.com...")
 //   10058 — per-object simultaneous-read rate limit ("Reduce your rate of simultaneous reads...")
-const R2_TRANSIENT_RE = /\b(?:10001|10058)\b|Reduce your rate of simultaneous reads|We encountered an internal error\. Please try again/i;
+const R2_TRANSIENT_RE = /\b(?:10001|10043|10058)\b|Reduce your rate of simultaneous reads|We encountered an internal error\. Please try again|cloudflarestatus\.com/i;
 
 export function isR2TransientError(err: unknown): boolean {
   return err instanceof Error && R2_TRANSIENT_RE.test(err.message);
