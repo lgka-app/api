@@ -48,7 +48,7 @@ export function isR2TransientError(err: unknown): boolean {
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export const READ_BACKOFF_MS = [40, 120] as const;
+export const READ_BACKOFF_MS = [80, 220, 500] as const;
 export const WRITE_BACKOFF_MS = [60, 180, 420] as const;
 
 export async function withR2Retry<T>(

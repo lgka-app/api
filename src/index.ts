@@ -4,6 +4,7 @@ import type { AppEnv } from "./env";
 import { runDueJobs } from "./jobs";
 import { adminRoutes } from "./routes/admin";
 import { v1Routes } from "./routes/v1";
+import { isR2TransientError } from "./store";
 
 const app = new Hono<{ Bindings: AppEnv }>();
 
@@ -35,6 +36,10 @@ app.notFound((c) => c.json({ error: "not found" }, 404));
 app.onError((err, c) => {
   const path = new URL(c.req.url).pathname;
   console.log(JSON.stringify({ error: err.message, path }));
+  if (isR2TransientError(err)) {
+    c.header("Retry-After", "2");
+    return c.json({ error: "temporary storage error" }, 503);
+  }
   c.executionCtx.waitUntil(alertNow(c.env, "http:500", "Unhandled API error (HTTP 500)", `${err.message} (${c.req.method} ${path})`));
   return c.json({ error: "internal error" }, 500);
 });
