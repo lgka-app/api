@@ -57,6 +57,15 @@ interface RunState {
 }
 
 export async function runDueJobs(env: AppEnv, opts: { force?: JobName[] | "all" } = {}): Promise<{ ran: JobResult[]; skipped: JobName[]; locked?: boolean }> {
+  const hasForce = opts.force === "all" || (Array.isArray(opts.force) && opts.force.length > 0);
+  if (!hasForce) {
+    const pre = (await getState<RunState>(env, "runs")) ?? {};
+    const tPre = berlinTime();
+    const anyDue = JOB_NAMES.some(
+      (job) => minutesSince(pre.lastRunAt?.[job]) >= intervalMinutes(job, tPre, !!pre.lastResult?.[job]?.error) - 0.25,
+    );
+    if (!anyDue) return { ran: [], skipped: [...JOB_NAMES] };
+  }
   const token = await acquireLock(env, "cron", 120);
   if (!token) return { ran: [], skipped: JOB_NAMES, locked: true };
   try {
@@ -84,7 +93,9 @@ export async function runDueJobs(env: AppEnv, opts: { force?: JobName[] | "all" 
       run.lastRunAt[job] = nowIso();
       run.lastResult[job] = { ...result, at: run.lastRunAt[job]!, ms: Date.now() - started };
       ran.push(result);
-      console.log(JSON.stringify({ job, changed: result.changed, ms: Date.now() - started, error: result.error, notes: result.notes.slice(0, 8) }));
+      if (result.changed || result.error) {
+        console.log(JSON.stringify({ job, changed: result.changed, ms: Date.now() - started, error: result.error, notes: result.notes.slice(0, 8) }));
+      }
     }
     if (ran.length > 0) await putState(env, "runs", run);
     // e-mail the owner about failures; never let alerting break the run itself
