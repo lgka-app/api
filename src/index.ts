@@ -17,11 +17,15 @@ app.use("*", async (c, next) => {
 });
 
 app.get("/", (c) =>
-  c.json({
-    name: "LGKA+ API",
-    docs: "https://github.com/lgka-app/api",
-    endpoints: ["/healthz", "/v1/sync", "/v1/manifest", "/v1/{substitutions|schedules|news|events|weather|kollegium}", "/v1/files/{sha256}.pdf"],
-  }),
+  c.json(
+    {
+      name: "LGKA+ API",
+      docs: "https://github.com/lgka-app/api",
+      endpoints: ["/healthz", "/v1/sync", "/v1/manifest", "/v1/{substitutions|schedules|news|events|weather|kollegium}", "/v1/files/{sha256}.pdf"],
+    },
+    200,
+    { "Cache-Control": "public, max-age=3600" },
+  ),
 );
 
 // Watchdog: a cron that stopped running cannot alert, so app traffic checks it (throttled per isolate).
