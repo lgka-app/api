@@ -59,7 +59,7 @@ export async function withR2Retry<T>(
     try {
       return await op();
     } catch (err) {
-      if (attempt < backoffMs.length && isR2TransientError(err)) {
+      if (attempt < Math.min(3, backoffMs.length) && isR2TransientError(err)) {
         await delay(backoffMs[attempt]! + Math.floor(Math.random() * 100));
         continue;
       }

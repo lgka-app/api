@@ -1,3 +1,4 @@
+import { checkBatch, MAX_ARTICLES } from "../limits";
 import type { AppEnv } from "../env";
 import { minutesSince, nowIso } from "../lib/time";
 import { parseNewsArticle, parseNewsList, sortNewestFirst, type NewsArticle, type NewsArticleContent } from "../parsers/news";
@@ -30,6 +31,7 @@ export async function refreshNews(env: AppEnv): Promise<JobResult> {
     const entries = parseNewsList(utf8(list.bytes));
     // an empty list means the page layout changed: keep the previous news instead of publishing nothing
     if (entries.length === 0) throw new Error("news list parsed 0 articles (page layout changed?)");
+    checkBatch(entries.length, MAX_ARTICLES, "entries");
     const fetchedAt = state.articleFetchedAt ?? {};
     const byUrl = new Map(current.articles.map((a) => [a.url, a]));
 

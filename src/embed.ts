@@ -3,6 +3,7 @@
 //
 //   embed=pdf                      every resource that has PDFs
 //   embed=substitutions.pdf        only that resource (comma-separated list ok)
+import { checkBatch, MAX_SCHEDULES } from "./limits";
 import type { AppEnv, ResourceName } from "./env";
 import { isResourceName } from "./env";
 import { fileKey, getEmbeddedRaw, putEmbedded, withR2Retry, type StoredResource } from "./store";
@@ -49,6 +50,7 @@ export async function embeddedResourceJson(env: AppEnv, name: ResourceName, stor
 /** Mutates `data` in place, adding `pdf.base64` to every PDF reference of the resource. */
 export async function embedPdfs(env: AppEnv, name: ResourceName, data: unknown): Promise<void> {
   const refs = pdfRefs(name, data);
+  checkBatch(refs.length, MAX_SCHEDULES, "refs");
   await Promise.all(
     refs.map(async (ref) => {
       const bytes = await withR2Retry(async () => {
