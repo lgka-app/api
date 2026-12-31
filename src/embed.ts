@@ -17,7 +17,7 @@ interface PdfRef {
 const PDF_RESOURCES: readonly ResourceName[] = ["substitutions", "schedules"];
 
 /** Which resources the caller wants PDFs inlined for (empty set = none). */
-export function embedTargets(query: Record<string, string>): Set<ResourceName> {
+export function embedTargets(query: Record<string, string | undefined>): Set<ResourceName> {
   const out = new Set<ResourceName>();
   for (const raw of (query.embed ?? "").split(",")) {
     const token = raw.trim();
