@@ -34,7 +34,6 @@ export const COLUMN_NAMES = [
   "note", // Text
 ] as const;
 
-export type ColumnName = (typeof COLUMN_NAMES)[number];
 
 export interface SubstitutionEntry {
   type: string | null;
