@@ -1,3 +1,4 @@
+import { checkBatch, MAX_SCHEDULES } from "../limits";
 import type { AppEnv } from "../env";
 import { readPdf } from "../lib/pdf";
 import { nowIso } from "../lib/time";
@@ -43,6 +44,7 @@ export async function refreshSchedules(env: AppEnv): Promise<JobResult> {
     const links = parseSchedulePage(utf8(page.bytes));
     // no PDF links means the page layout changed: keep the previous timetables instead of publishing none
     if (links.length === 0) throw new Error("schedule page parsed 0 PDF links (page layout changed?)");
+    checkBatch(links.length, MAX_SCHEDULES, "links");
     state.page = { etag: page.etag, lastModified: page.lastModified, sha256: page.sha256 };
 
     const pdfs = state.pdfs ?? {};

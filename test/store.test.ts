@@ -1,3 +1,6 @@
+import { syncTargets } from "../src/env";
+import { embedPdfs } from "../src/embed";
+import { checkBatch, MAX_ARTICLES } from "../src/limits";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppEnv } from "../src/env";
 import { JOB_NAMES, runDueJobs } from "../src/jobs";
@@ -15,6 +18,7 @@ import {
   putState,
   releaseLock,
   stateKey,
+  withR2Retry,
 } from "../src/store";
 
 /** In-memory R2 bucket with the conditional-write semantics the store relies on. */
@@ -281,5 +285,40 @@ describe("gc", () => {
     const result = await gcFiles(env);
     expect(result.notes[0]).toBe("deleted 1, kept 0, referenced 0");
     expect([...bucket.objects.keys()].sort()).toEqual(["data/manifest.json", "data/res/weather.json", "data/state/runs.json", "locks/cron"]);
+  });
+});
+
+describe("sync work limits", () => {
+  it("preserves order and reads each resource once", () => {
+    expect(syncTargets({ only: "news, schedules,news,unknown,schedules" })).toEqual(["news", "schedules"]);
+  });
+  it("stops a repeated continuation cursor before processing the page again", async () => {
+    const list = vi.spyOn(bucket, "list").mockImplementation(async () => ({ objects: [], truncated: true, cursor: "same" }));
+    await expect(gcFiles(env)).rejects.toThrow("cursor");
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+  it("bounds even distinct pages", async () => {
+    let n = 0;
+    vi.spyOn(bucket, "list").mockImplementation(async () => ({ objects: [], truncated: true, cursor: String(++n) }));
+    await expect(gcFiles(env)).rejects.toThrow("page limit");
+    expect(n).toBe(10);
+  });
+  it("leaves surplus expired objects for later", async () => {
+    for (let i=0; i<101; ++i) bucket.objects.set("files/"+String(i).padStart(64,"0")+".pdf", { text:"", etag:"", uploaded:new Date(0) });
+    await expect(gcFiles(env)).rejects.toThrow("deletion limit");
+    expect(bucket.objects.size).toBe(1);
+  });
+  it("rejects oversized embeds before reading files", async () => {
+    const get = vi.spyOn(bucket, "get");
+    const items = Array(25).fill({ pdf: { sha256:"a".repeat(64), bytes:1 } });
+    await expect(embedPdfs(env,"schedules",{items})).rejects.toThrow("sync limit");
+    expect(get).not.toHaveBeenCalled();
+    expect(() => checkBatch(80,MAX_ARTICLES,"news")).not.toThrow();
+    expect(() => checkBatch(81,MAX_ARTICLES,"news")).toThrow("sync limit");
+  });
+  it("allows at most four attempts even with longer backoff", async () => {
+    const op = vi.fn(async () => { throw new Error("10043"); });
+    await expect(withR2Retry(op,[0,0,0,0])).rejects.toThrow("10043");
+    expect(op).toHaveBeenCalledTimes(4);
   });
 });

@@ -25,6 +25,6 @@ export function isResourceName(s: string): s is ResourceName {
 
 /** Which resources a `/v1/sync` query covers. */
 export function syncTargets(query: Record<string, string>): ResourceName[] {
-  if (query.only) return query.only.split(",").map((s) => s.trim()).filter(isResourceName);
+  if (query.only) return [...new Set(query.only.split(",").map((s) => s.trim()).filter(isResourceName))];
   return RESOURCE_NAMES.filter((name) => !SYNC_OPT_IN.includes(name) || name in query);
 }

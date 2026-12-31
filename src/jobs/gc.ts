@@ -19,8 +19,15 @@ export async function gcFiles(env: AppEnv): Promise<JobResult> {
   let deleted = 0;
   let kept = 0;
   let cursor: string | undefined;
+  const cursors = new Set<string>();
+  let pages = 0;
   do {
+    if (++pages > 10) throw new Error("GC page limit reached");
     const page = await withR2Retry(() => env.FILES.list({ prefix: "files/", cursor, limit: 500 }), WRITE_BACKOFF_MS);
+    if (page.truncated) {
+      if (!page.cursor || cursors.has(page.cursor)) throw new Error("GC cursor did not advance");
+      cursors.add(page.cursor);
+    }
     for (const obj of page.objects) {
       // Only ever touch mirrored PDFs; data/ and locks/ live in the same bucket.
       const match = /^files\/([0-9a-f]{64})\.pdf$/.exec(obj.key);
@@ -28,6 +35,7 @@ export async function gcFiles(env: AppEnv): Promise<JobResult> {
       const sha = match[1]!;
       const old = Date.now() - obj.uploaded.getTime() > GRACE_MS;
       if (!referenced.has(sha) && old) {
+        if (deleted >= 100) throw new Error("GC deletion limit reached");
         await withR2Retry(() => env.FILES.delete(obj.key), WRITE_BACKOFF_MS);
         deleted++;
       } else {
